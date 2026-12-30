@@ -18,7 +18,7 @@ namespace spreadinterp {
 template<typename T, int KEREVALMETH, int ndim, int ns>
 __global__ FINUFFT_FLATTEN void spread_output_driven(
     cufinufft_gpu_data<T> p, const cuda_complex<T> *c, cuda_complex<T> *fw, int np) {
-  extern __shared__ char sharedbuf[];
+  extern __shared__ __align__(16) char sharedbuf[];
 
   T sigma   = p.sigma;
   T es_c    = p.es_c;
@@ -39,16 +39,11 @@ __global__ FINUFFT_FLATTEN void spread_output_driven(
   auto [padded_size, local_subgrid_size] = get_padded_subgrid_info<ndim, ns>(binsizes);
 
   using kernel_data = cuda::std::array<cuda::std::array<T, ns>, ndim>;
-  auto *kerevals    = reinterpret_cast<kernel_data *>(sharedbuf);
-  // Offset pointer into sharedbuf after kerevals
-  auto *nupts_sm =
-      reinterpret_cast<cuda_complex<T> *>(sharedbuf + np * sizeof(kernel_data));
-  auto *shift = reinterpret_cast<cuda::std::array<int, ndim> *>(
-      sharedbuf + np * sizeof(kernel_data) + np * sizeof(cuda_complex<T>));
-
-  auto *local_subgrid = reinterpret_cast<cuda_complex<T> *>(
-      sharedbuf + np * sizeof(kernel_data) + np * sizeof(cuda_complex<T>) +
-      np * sizeof(cuda::std::array<int, ndim>));
+  // Keep the most strictly aligned arrays first, even for an odd point count.
+  auto *local_subgrid = reinterpret_cast<cuda_complex<T> *>(sharedbuf);
+  auto *nupts_sm      = local_subgrid + local_subgrid_size;
+  auto *kerevals      = reinterpret_cast<kernel_data *>(nupts_sm + np);
+  auto *shift         = reinterpret_cast<cuda::std::array<int, ndim> *>(kerevals + np);
 
   // set local_subgrid to zero
   for (int i = threadIdx.x; i < local_subgrid_size; i += blockDim.x) {
@@ -95,12 +90,11 @@ __global__ FINUFFT_FLATTEN void spread_output_driven(
       __syncthreads();
     }
   }
-  /* write to global memory */
-  for (int n = threadIdx.x; n < local_subgrid_size; n += blockDim.x) {
-    const int outidx =
-        output_index_from_flat_local_index<ndim, ns>(n, padded_size, offset, p.nf123);
-    atomicAddComplexGlobal<T>(fw + outidx, local_subgrid[n]);
-  }
+  // Skip padding beyond the periodic halo of a partial last bin.
+  shared_mem_copy_helper<T, ndim, ns>(
+      binsizes, offset, p.nf123, [fw, local_subgrid](int local, int global) {
+        atomicAddComplexGlobal<T>(fw + global, local_subgrid[local]);
+      });
 }
 
 // Output-driven spreading CPU driver

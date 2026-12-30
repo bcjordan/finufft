@@ -50,7 +50,11 @@ template<typename T> __forceinline__ __device__ auto atomicAdd_block(T *address,
  *       It is also safer on bounds.
  */
 template<typename T> __forceinline__ __device__ auto interval(const int ns, const T x) {
-  const auto xstart = int(std::ceil(x - T(ns) * T(.5)));
+  const auto cell   = static_cast<std::int64_t>(std::floor(x));
+  const T frac      = x - static_cast<T>(cell);
+  const T half      = (ns & 1) ? T(0.5) : T(0);
+  const int delta   = -(ns / 2) + int(frac > half);
+  const auto xstart = static_cast<int>(cell + delta);
   const auto xend   = xstart + ns - 1;
   return int2{xstart, xend};
 }

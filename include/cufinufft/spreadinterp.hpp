@@ -167,20 +167,30 @@ inline std::int64_t nf_product_checked(const cuda::std::array<std::int64_t, 3> &
 // For the current nonuniform point (given via idx), compute the set of
 // start indices of the spreading/interpolation area in the locally stored subgrid.
 // Also compute the kernel values to use in spreading/interpolation.
+template<typename T, int ns>
+__forceinline__ __device__ auto stencil_start_and_residual(const T u) {
+  const std::int64_t cell = static_cast<std::int64_t>(u);
+  const T frac            = u - static_cast<T>(cell);
+  constexpr T half        = (ns & 1) ? T(0.5) : T(0);
+  const int delta         = -(ns / 2) + int(frac > half);
+  const int s             = static_cast<int>(cell + delta);
+  const T residual        = static_cast<T>(delta) - frac;
+  return cuda::std::make_tuple(s, residual);
+}
+
 template<typename T, int KEREVALMETH, int ndim, int ns>
 __device__ auto get_kerval_and_local_start(
     int idx, cuda::std::array<const T *, 3> xyz, cuda::std::array<int, 3> nf,
     cuda::std::array<int, ndim> offset, T sigma, T es_c, T es_beta) {
-  constexpr auto ns_2f = T(ns * .5);
   cuda::std::array<cuda::std::array<T, ns>, ndim> ker;
   cuda::std::array<int, ndim> start;
   for (int idim = 0; idim < ndim; ++idim) {
     const auto rescaled = fold_rescale(loadReadOnly(xyz[idim] + idx), nf[idim]);
-    const auto s        = int(std::ceil(rescaled - ns_2f));
+    const auto [s, pos] = stencil_start_and_residual<T, ns>(rescaled);
     if constexpr (KEREVALMETH == 1) {
-      eval_kernel_vec_horner<T, ns>(&ker[idim][0], T(s) - rescaled, sigma);
+      eval_kernel_vec_horner<T, ns>(&ker[idim][0], pos, sigma);
     } else {
-      eval_kernel_vec<T, ns>(&ker[idim][0], T(s) - rescaled, es_c, es_beta);
+      eval_kernel_vec<T, ns>(&ker[idim][0], pos, es_c, es_beta);
     }
     start[idim] = s - offset[idim];
   }
@@ -195,16 +205,15 @@ template<typename T, int KEREVALMETH, int ndim, int ns>
 __device__ auto get_kerval_and_startpos_nuptsdriven(
     int idx, cuda::std::array<const T *, 3> xyz, cuda::std::array<int, 3> nf, T sigma,
     T es_c, T es_beta) {
-  constexpr auto ns_2f = T(ns * .5);
   cuda::std::array<cuda::std::array<T, ns>, ndim> ker;
   cuda::std::array<int, ndim> start;
   for (size_t idim = 0; idim < ndim; ++idim) {
     const auto rescaled = fold_rescale(loadReadOnly(xyz[idim] + idx), nf[idim]);
-    const auto s        = int(std::ceil(rescaled - ns_2f));
+    const auto [s, pos] = stencil_start_and_residual<T, ns>(rescaled);
     if constexpr (KEREVALMETH == 1) {
-      eval_kernel_vec_horner<T, ns>(&ker[idim][0], T(s) - rescaled, sigma);
+      eval_kernel_vec_horner<T, ns>(&ker[idim][0], pos, sigma);
     } else {
-      eval_kernel_vec<T, ns>(&ker[idim][0], T(s) - rescaled, es_c, es_beta);
+      eval_kernel_vec<T, ns>(&ker[idim][0], pos, es_c, es_beta);
     }
     start[idim] = s + ((s < 0) ? nf[idim] : 0);
   }

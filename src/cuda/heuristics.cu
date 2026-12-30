@@ -274,14 +274,21 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
     break;
   }
 
-  case 4:
+  case 4: {
+    // Block gather imports one neighboring bin on each side of the output box.
+    const int halo = (ns + 1) / 2;
+    const int bin  = halo > 4 ? 8 : 4;
     if (opts->gpu_obinsizex == 0) opts->gpu_obinsizex = 8;
     if (opts->gpu_obinsizey == 0) opts->gpu_obinsizey = 8;
     if (opts->gpu_obinsizez == 0) opts->gpu_obinsizez = 8;
-    if (opts->gpu_binsizex == 0) opts->gpu_binsizex = 4;
-    if (opts->gpu_binsizey == 0) opts->gpu_binsizey = 4;
-    if (opts->gpu_binsizez == 0) opts->gpu_binsizez = 4;
+    set_bins(bin);
+    if (dim == 3 && (opts->gpu_binsizex < halo || opts->gpu_binsizey < halo ||
+                     opts->gpu_binsizez < halo)) {
+      fprintf(stderr, "[cufinufft] Method 4 needs a bin width of at least %d.\n", halo);
+      throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
+    }
     break;
+  }
 
   default:
     throw std::runtime_error(
