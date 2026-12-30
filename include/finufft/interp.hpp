@@ -456,8 +456,8 @@ void interp_cube(T *FINUFFT_RESTRICT target, const T *du, const T *ker1,
 
 template<typename TF>
 template<int NS, int NC, int NDIMS>
-FINUFFT_NEVER_INLINE int FINUFFT_PLAN_T<TF>::interpSorted_kernel(
-    TF *data_uniform, TF *data_nonuniform) const
+FINUFFT_NEVER_INLINE int FINUFFT_PLAN_T<TF>::interpSorted_kernel(TF *grids, TF *points,
+                                                                 int batch) const
 // Interpolate to NU pts in sorted order from a uniform grid. See spreadinterp() for doc.
 {
   using namespace finufft::spreadinterp;
@@ -499,57 +499,63 @@ FINUFFT_NEVER_INLINE int FINUFFT_PLAN_T<TF>::interpSorted_kernel(
     [[maybe_unused]] auto *FINUFFT_RESTRICT ker2 = kernel_values.data() + KBL::stride;
     [[maybe_unused]] auto *FINUFFT_RESTRICT ker3 = kernel_values.data() + 2 * KBL::stride;
 
-#pragma omp for schedule(dynamic, 1000)
-    for (BIGINT i = 0; i < BIGINT(M); i += CHUNKSIZE) {
-      const UBIGINT bufsize = (i + CHUNKSIZE > M) ? M - i : CHUNKSIZE;
-      for (UBIGINT ibuf = 0; ibuf < bufsize; ibuf++) {
-        UBIGINT j    = m.sortIndices[i + ibuf];
-        jlist[ibuf]  = j;
-        xjlist[ibuf] = fold_rescale<TF>(kx[j], N1);
-        if constexpr (NDIMS >= 2) yjlist[ibuf] = fold_rescale<TF>(ky[j], N2);
-        if constexpr (NDIMS == 3) zjlist[ibuf] = fold_rescale<TF>(kz[j], N3);
-      }
-
-      for (UBIGINT ibuf = 0; ibuf < bufsize; ibuf++) {
-        const auto xj = xjlist[ibuf];
-
-        auto *FINUFFT_RESTRICT target = outbuf + 2 * ibuf;
-
-        const auto i1 = BIGINT(std::ceil(xj - ns2));
-        const auto x1 = std::ceil(xj - ns2) - xj;
-
-        if constexpr (NDIMS == 1) {
-          evaluate_kernel_vector<NS, NC, TF, simd_type>(kernel_values.data(),
-                                                        horner_coeffs_ptr, x1);
-          interp_line<TF, NS, simd_type>(target, data_uniform, ker1, i1, N1);
-        } else if constexpr (NDIMS == 2) {
-          const auto yj = yjlist[ibuf];
-          const auto i2 = BIGINT(std::ceil(yj - ns2));
-          const auto x2 = std::ceil(yj - ns2) - yj;
-          evaluate_kernel_vector<NS, NC, TF, simd_type>(kernel_values.data(),
-                                                        horner_coeffs_ptr, x1, x2);
-          interp_square<TF, NS, simd_type>(target, data_uniform, ker1, ker2, i1, i2, N1,
-                                           N2);
-        } else {
-          const auto yj = yjlist[ibuf];
-          const auto zj = zjlist[ibuf];
-          const auto i2 = BIGINT(std::ceil(yj - ns2));
-          const auto i3 = BIGINT(std::ceil(zj - ns2));
-          const auto x2 = std::ceil(yj - ns2) - yj;
-          const auto x3 = std::ceil(zj - ns2) - zj;
-          evaluate_kernel_vector<NS, NC, TF, simd_type>(kernel_values.data(),
-                                                        horner_coeffs_ptr, x1, x2, x3);
-          interp_cube<TF, NS, simd_type>(target, data_uniform, ker1, ker2, ker3, i1, i2,
-                                         i3, N1, N2, N3);
+    // Distribute complete SIMD chunks across the batch in one team.
+    // No two chunks write the same (vector, point) pair. Static scheduling
+    // avoids handing the entire small problem to a single worker.
+#pragma omp for collapse(2) schedule(static)
+    for (BIGINT ib = 0; ib < batch; ++ib)
+      for (BIGINT i = 0; i < BIGINT(M); i += CHUNKSIZE) {
+        auto *data_uniform    = grids + 2 * ib * nf();
+        auto *data_nonuniform = points + 2 * ib * M;
+        const UBIGINT bufsize = (i + CHUNKSIZE > M) ? M - i : CHUNKSIZE;
+        for (UBIGINT ibuf = 0; ibuf < bufsize; ibuf++) {
+          UBIGINT j    = m.sortIndices[i + ibuf];
+          jlist[ibuf]  = j;
+          xjlist[ibuf] = fold_rescale<TF>(kx[j], N1);
+          if constexpr (NDIMS >= 2) yjlist[ibuf] = fold_rescale<TF>(ky[j], N2);
+          if constexpr (NDIMS == 3) zjlist[ibuf] = fold_rescale<TF>(kz[j], N3);
         }
-      }
 
-      for (UBIGINT ibuf = 0; ibuf < bufsize; ibuf++) {
-        const UBIGINT j            = jlist[ibuf];
-        data_nonuniform[2 * j]     = outbuf[2 * ibuf];
-        data_nonuniform[2 * j + 1] = outbuf[2 * ibuf + 1];
-      }
-    } // end NU targ loop
+        for (UBIGINT ibuf = 0; ibuf < bufsize; ibuf++) {
+          const auto xj                 = xjlist[ibuf];
+
+          auto *FINUFFT_RESTRICT target = outbuf + 2 * ibuf;
+
+          const auto i1                 = BIGINT(std::ceil(xj - ns2));
+          const auto x1                 = std::ceil(xj - ns2) - xj;
+
+          if constexpr (NDIMS == 1) {
+            evaluate_kernel_vector<NS, NC, TF, simd_type>(kernel_values.data(),
+                                                          horner_coeffs_ptr, x1);
+            interp_line<TF, NS, simd_type>(target, data_uniform, ker1, i1, N1);
+          } else if constexpr (NDIMS == 2) {
+            const auto yj = yjlist[ibuf];
+            const auto i2 = BIGINT(std::ceil(yj - ns2));
+            const auto x2 = std::ceil(yj - ns2) - yj;
+            evaluate_kernel_vector<NS, NC, TF, simd_type>(kernel_values.data(),
+                                                          horner_coeffs_ptr, x1, x2);
+            interp_square<TF, NS, simd_type>(target, data_uniform, ker1, ker2, i1, i2, N1,
+                                             N2);
+          } else {
+            const auto yj = yjlist[ibuf];
+            const auto zj = zjlist[ibuf];
+            const auto i2 = BIGINT(std::ceil(yj - ns2));
+            const auto i3 = BIGINT(std::ceil(zj - ns2));
+            const auto x2 = std::ceil(yj - ns2) - yj;
+            const auto x3 = std::ceil(zj - ns2) - zj;
+            evaluate_kernel_vector<NS, NC, TF, simd_type>(kernel_values.data(),
+                                                          horner_coeffs_ptr, x1, x2, x3);
+            interp_cube<TF, NS, simd_type>(target, data_uniform, ker1, ker2, ker3, i1, i2,
+                                           i3, N1, N2, N3);
+          }
+        }
+
+        for (UBIGINT ibuf = 0; ibuf < bufsize; ibuf++) {
+          const UBIGINT j            = jlist[ibuf];
+          data_nonuniform[2 * j]     = outbuf[2 * ibuf];
+          data_nonuniform[2 * j + 1] = outbuf[2 * ibuf + 1];
+        }
+      } // end NU targ loop
   } // end parallel section
   if (m.spopts.debug) printf("\tt2 spreading loop: \t%.3g s\n", timer.elapsedsec());
   return 0;
@@ -567,11 +573,12 @@ template<typename TF> struct FINUFFT_PLAN_T<TF>::InterpSorted1dCaller {
   const FINUFFT_PLAN_T &plan;
   TF *du;
   TF *dnu;
+  int batch;
   template<int NS, int NC> int operator()() const {
     if constexpr (!::finufft::kernel::ValidKernelParams<NS, NC>())
       return finufft::spreadinterp::report_invalid_kernel_params(NS, NC);
     else
-      return plan.template interpSorted_kernel<NS, NC, 1>(du, dnu);
+      return plan.template interpSorted_kernel<NS, NC, 1>(du, dnu, batch);
   }
 };
 
@@ -579,11 +586,12 @@ template<typename TF> struct FINUFFT_PLAN_T<TF>::InterpSorted2dCaller {
   const FINUFFT_PLAN_T &plan;
   TF *du;
   TF *dnu;
+  int batch;
   template<int NS, int NC> int operator()() const {
     if constexpr (!::finufft::kernel::ValidKernelParams<NS, NC>())
       return finufft::spreadinterp::report_invalid_kernel_params(NS, NC);
     else
-      return plan.template interpSorted_kernel<NS, NC, 2>(du, dnu);
+      return plan.template interpSorted_kernel<NS, NC, 2>(du, dnu, batch);
   }
 };
 
@@ -591,12 +599,13 @@ template<typename TF> struct FINUFFT_PLAN_T<TF>::InterpSorted3dCaller {
   const FINUFFT_PLAN_T &plan;
   TF *du;
   TF *dnu;
+  int batch;
   template<int NS, int NC>
   int operator()() const {
     if constexpr (!::finufft::kernel::ValidKernelParams<NS, NC>())
       return finufft::spreadinterp::report_invalid_kernel_params(NS, NC);
     else
-      return plan.template interpSorted_kernel<NS, NC, 3>(du, dnu);
+      return plan.template interpSorted_kernel<NS, NC, 3>(du, dnu, batch);
   }
 };
 
@@ -606,10 +615,11 @@ template<typename TF> struct FINUFFT_PLAN_T<TF>::InterpSorted3dCaller {
 // provide explicit instantiations without repeating the other dimensions.
 
 template<typename TF>
-int FINUFFT_PLAN_T<TF>::interpSorted_1d(TF *data_uniform, TF *data_nonuniform) const {
+int FINUFFT_PLAN_T<TF>::interpSorted_1d(TF *data_uniform, TF *data_nonuniform,
+                                        int batch) const {
   using namespace finufft::spreadinterp;
   using namespace finufft::common;
-  InterpSorted1dCaller caller{*this, data_uniform, data_nonuniform};
+  InterpSorted1dCaller caller{*this, data_uniform, data_nonuniform, batch};
   using NsSeq = poet::inclusive_range<MIN_NSPREAD, MAX_NSPREAD<TF>>;
   using NcSeq = poet::inclusive_range<MIN_NC, MAX_NC>;
   return poet::dispatch(caller,
@@ -618,10 +628,11 @@ int FINUFFT_PLAN_T<TF>::interpSorted_1d(TF *data_uniform, TF *data_nonuniform) c
 }
 
 template<typename TF>
-int FINUFFT_PLAN_T<TF>::interpSorted_2d(TF *data_uniform, TF *data_nonuniform) const {
+int FINUFFT_PLAN_T<TF>::interpSorted_2d(TF *data_uniform, TF *data_nonuniform,
+                                        int batch) const {
   using namespace finufft::spreadinterp;
   using namespace finufft::common;
-  InterpSorted2dCaller caller{*this, data_uniform, data_nonuniform};
+  InterpSorted2dCaller caller{*this, data_uniform, data_nonuniform, batch};
   using NsSeq = poet::inclusive_range<MIN_NSPREAD, MAX_NSPREAD<TF>>;
   using NcSeq = poet::inclusive_range<MIN_NC, MAX_NC>;
   return poet::dispatch(caller,
@@ -630,10 +641,11 @@ int FINUFFT_PLAN_T<TF>::interpSorted_2d(TF *data_uniform, TF *data_nonuniform) c
 }
 
 template<typename TF>
-int FINUFFT_PLAN_T<TF>::interpSorted_3d(TF *data_uniform, TF *data_nonuniform) const {
+int FINUFFT_PLAN_T<TF>::interpSorted_3d(TF *data_uniform, TF *data_nonuniform,
+                                        int batch) const {
   using namespace finufft::spreadinterp;
   using namespace finufft::common;
-  InterpSorted3dCaller caller{*this, data_uniform, data_nonuniform};
+  InterpSorted3dCaller caller{*this, data_uniform, data_nonuniform, batch};
   using NsSeq = poet::inclusive_range<MIN_NSPREAD, MAX_NSPREAD<TF>>;
   using NcSeq = poet::inclusive_range<MIN_NC, MAX_NC>;
   return poet::dispatch(caller,
@@ -644,13 +656,14 @@ int FINUFFT_PLAN_T<TF>::interpSorted_3d(TF *data_uniform, TF *data_nonuniform) c
 // ---------- FINUFFT_PLAN_T interpSorted method definition ----------
 
 template<typename TF>
-int FINUFFT_PLAN_T<TF>::interpSorted(TF *data_uniform, TF *data_nonuniform) const
+int FINUFFT_PLAN_T<TF>::interpSorted(TF *data_uniform, TF *data_nonuniform,
+                                     int batch) const
 // Dispatches to the per-dimension interpSorted_Nd based on this->dim.
 // Uses plan members sortIndices, nfdim, nj, XYZ, spopts, nc, horner_coeffs, dim.
 // Previous args (sort_indices, N1, N2, N3, M, kx, ky, kz, opts, horner_coeffs, nc)
 // are now plan members. Converted to class member, Barbone 2/24/26.
 {
-  if (dim == 1) return interpSorted_1d(data_uniform, data_nonuniform);
-  if (dim == 2) return interpSorted_2d(data_uniform, data_nonuniform);
-  return interpSorted_3d(data_uniform, data_nonuniform);
+  if (dim == 1) return interpSorted_1d(data_uniform, data_nonuniform, batch);
+  if (dim == 2) return interpSorted_2d(data_uniform, data_nonuniform, batch);
+  return interpSorted_3d(data_uniform, data_nonuniform, batch);
 }

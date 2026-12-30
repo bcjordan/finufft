@@ -213,6 +213,13 @@ public:
   }
   gpu_scratch(const gpu_scratch &) = delete;
   gpu_scratch &operator=(const gpu_scratch &) = delete;
+  void ensure(std::size_t n) {
+    if (n <= n_) return;
+    auto ptr = alloc_.allocate(n);
+    if (n_) alloc_.deallocate(ptr_, n_);
+    ptr_ = ptr;
+    n_   = n;
+  }
   T *data() const { return n_ ? thrust::raw_pointer_cast(ptr_) : nullptr; }
 };
 
@@ -391,6 +398,8 @@ private:
   gpu_array<int> numnupts{0, alloc};
   gpu_array<int> subprob_to_nupts{0, alloc};
 
+  // Retain the fine grid for subsequent executions on this plan's stream.
+  mutable gpu_scratch<cuda_complex<T>> fw_cache{0, alloc};
   cufft_plan fftplan;
   cudaStream_t stream = 0;
 

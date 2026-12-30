@@ -190,7 +190,7 @@ private:
   // Compile-time-dispatched kernel method templates (NS=nspread, NC=horner degree).
   // Bodies are defined in interp.hpp and spread.hpp respectively.
   template<int NS, int NC, int NDIMS>
-  int interpSorted_kernel(TF *data_uniform, TF *data_nonuniform) const;
+  int interpSorted_kernel(TF *data_uniform, TF *data_nonuniform, int batch) const;
   template<int NS, int NC>
   void spread_subproblem_1d_kernel(BIGINT off1, UBIGINT size1, TF *FINUFFT_RESTRICT du,
                                    UBIGINT M, const TF *kx, const TF *dd) const noexcept;
@@ -241,10 +241,10 @@ private:
   int spreadSorted(TF *FINUFFT_RESTRICT data_uniform, const TF *data_nonuniform,
                    int batchSize = 1) const;
   int interpSorted(TF *FINUFFT_RESTRICT data_uniform,
-                   TF *FINUFFT_RESTRICT data_nonuniform) const;
-  int interpSorted_1d(TF *data_uniform, TF *data_nonuniform) const;
-  int interpSorted_2d(TF *data_uniform, TF *data_nonuniform) const;
-  int interpSorted_3d(TF *data_uniform, TF *data_nonuniform) const;
+                   TF *FINUFFT_RESTRICT data_nonuniform, int batch = 1) const;
+  int interpSorted_1d(TF *data_uniform, TF *data_nonuniform, int batch) const;
+  int interpSorted_2d(TF *data_uniform, TF *data_nonuniform, int batch) const;
+  int interpSorted_3d(TF *data_uniform, TF *data_nonuniform, int batch) const;
   int spreadinterpSorted(TF *data_uniform, TF *data_nonuniform, bool adjoint) const;
   TF evaluate_kernel_runtime(TF x) const;
   std::vector<int> gridsize_for_fft() const;

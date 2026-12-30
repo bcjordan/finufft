@@ -1,7 +1,4 @@
-// Per-dim instantiation TU: subproblem spread (gpu_method = 2).
-// Compiled three times via CMake foreach with -DCUFINUFFT_DIM={1,2,3}.
-// Also instantiates the prep helper shared with output-driven (gpu_method = 3).
-
+// Per-dim instantiation TU: subproblem spread (gpu_method = 2), batched over grid.y.
 #include "spreadinterp_common.cuh"
 #include <cstdint>
 #include <cufinufft/spreadinterp.hpp>
@@ -14,35 +11,35 @@
 namespace cufinufft {
 namespace spreadinterp {
 
-// Subprob spreading kernel
 template<typename T, int KEREVALMETH, int ndim, int ns>
 __global__ FINUFFT_FLATTEN void spread_subprob(
-    cufinufft_gpu_data<T> p, const cuda_complex<T> *c, cuda_complex<T> *fw) {
+    cufinufft_gpu_data<T> p, const cuda_complex<T> *c_base, cuda_complex<T> *fw_base) {
   extern __shared__ char sharedbuf[];
-  auto fwshared = (cuda_complex<T> *)sharedbuf;
+  auto fwshared             = (cuda_complex<T> *)sharedbuf;
 
-  T sigma   = p.sigma;
-  T es_c    = p.es_c;
-  T es_beta = p.es_beta;
+  const std::int64_t t      = blockIdx.y;
+  const cuda_complex<T> *c  = c_base + t * p.M;
+  cuda_complex<T> *fw       = fw_base + t * p.nf;
 
-  // assume that bin_size > ns/2;
-  auto info         = compute_subprob_block_info<T, ndim>(p, blockIdx.x);
-  auto &binsizes    = info.binsizes;
-  auto &nbins       = info.nbins;
-  auto &offset      = info.offset;
-  const int ptstart = info.ptstart;
-  const int nupts   = info.nupts;
+  const T sigma             = p.sigma;
+  const T es_c              = p.es_c;
+  const T es_beta           = p.es_beta;
+
+  auto info                 = compute_subprob_block_info<T, ndim>(p, blockIdx.x);
+  auto &binsizes            = info.binsizes;
+  auto &offset              = info.offset;
+  const int ptstart         = info.ptstart;
+  const int nupts           = info.nupts;
 
   constexpr auto ns_2       = (ns + 1) / 2;
   constexpr auto rounded_ns = ns_2 * 2;
 
-  int N = 1;
+  int N                     = 1;
   for (int idim = 0; idim < ndim; ++idim) N *= binsizes[idim] + rounded_ns;
 
   for (int i = threadIdx.x; i < N; i += blockDim.x) {
     fwshared[i] = cuda_complex<T>{0, 0};
   }
-
   __syncthreads();
 
   for (int i = threadIdx.x; i < nupts; i += blockDim.x) {
@@ -87,27 +84,29 @@ __global__ FINUFFT_FLATTEN void spread_subprob(
       }
     }
   }
-
   __syncthreads();
 
-  /* write to global memory */
-  shared_mem_copy_helper<T, ndim, ns>(
-      binsizes, offset, p.nf123, [fw, fwshared](int idx_shared, int idx_global) {
-        atomicAddComplexGlobal<T>(fw + idx_global, fwshared[idx_shared]);
-      });
+  shared_mem_copy_helper<T, ndim, ns>(binsizes, offset, p.nf123,
+                                      [fw, fwshared](int idx_shared, int idx_global) {
+                                        const auto val = fwshared[idx_shared];
+                                        if (val.real() != T(0) || val.imag() != T(0)) {
+                                          atomicAddComplexGlobal<T>(fw + idx_global, val);
+                                        }
+                                      });
 }
 
-// Subprob spreading CPU driver
 template<typename T, int ndim, int ns>
 void spread_subprob_launch(const cufinufft_plan_t<T> &d_plan, const cuda_complex<T> *c,
                            cuda_complex<T> *fw, int blksize) {
   const auto sharedplanorysize = d_plan.shared_memory_required();
+  if (d_plan.totalnumsubprob == 0) return;
 
   const auto launch = [&](auto kernel) {
     cufinufft_set_shared_memory(kernel, d_plan);
-    for (std::int64_t t = 0; t < blksize; t++) {
-      kernel<<<d_plan.totalnumsubprob, 256, sharedplanorysize, d_plan.stream>>>(
-          d_plan, c + t * d_plan.M, fw + t * d_plan.nf);
+    for (std::int64_t t = 0; t < blksize; t += 65535) {
+      const dim3 grid(d_plan.totalnumsubprob, std::min<std::int64_t>(65535, blksize - t));
+      kernel<<<grid, 256, sharedplanorysize, d_plan.stream>>>(d_plan, c + t * d_plan.M,
+                                                              fw + t * d_plan.nf);
       THROW_IF_CUDA_ERROR();
     }
   };
@@ -154,10 +153,7 @@ template<typename T, int Ndim> void do_indexSort_subprob_and_OD(cufinufft_plan_t
           dethrust(p.idxnupts), p.nf123);
   THROW_IF_CUDA_ERROR();
 
-  /* --------------------------------------------- */
-  //        Determining Subproblem properties      //
-  /* --------------------------------------------- */
-  calc_subprob<<<(p.M + 1024 - 1) / 1024, 1024, 0, p.stream>>>(
+  calc_subprob<<<unsigned((nbins_tot + 1024 - 1) / 1024), 1024, 0, p.stream>>>(
       dethrust(p.binsize), dethrust(p.numsubprob), p.opts.gpu_maxsubprobsize, nbins_tot);
   THROW_IF_CUDA_ERROR();
 
@@ -173,9 +169,13 @@ template<typename T, int Ndim> void do_indexSort_subprob_and_OD(cufinufft_plan_t
   checkCudaErrors(cudaStreamSynchronize(p.stream));
   resize_discard(p.subprob_to_bin, totalnumsubprob);
 
-  map_b_into_subprob<<<(nbins[0] * nbins[1] + 1024 - 1) / 1024, 1024, 0, p.stream>>>(
-      dethrust(p.subprob_to_bin), dethrust(p.subprobstartpts), dethrust(p.numsubprob),
-      nbins_tot);
+  if (totalnumsubprob > 0) {
+    map_b_into_subprob_bs<<<unsigned((totalnumsubprob + 256 - 1) / 256), 256, 0,
+                            p.stream>>>(dethrust(p.subprob_to_bin),
+                                        dethrust(p.subprobstartpts), totalnumsubprob,
+                                        int(nbins_tot));
+    THROW_IF_CUDA_ERROR();
+  }
 
   p.totalnumsubprob = totalnumsubprob;
 }
