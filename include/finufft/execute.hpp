@@ -255,25 +255,15 @@ int FINUFFT_PLAN_T<T>::spreadinterpSortedBatch(
   ChaithyaGR 1/7/25: new arg fwBatch (won't be p.fwBatch if spreadinterponly=1)
 */
 {
-  // Both directions now put all threads on the whole batch, so nothing is left to
-  // select. Spread: the batch loop is folded into the loop over subprobs, so it is
-  // (vector, subprob) pairs that get assigned to threads - all threads stay busy
-  // whatever ntr is - and the wrapped add back can only collide between threads on the
-  // same vector's fine grid. Interp: the loop below stays sequential, but omp par
-  // inside sees all threads, and one vector is already M/CHUNKSIZE chunks >> nthr, so
-  // folding it in would expose no parallelism. Both beat the old nested case.
+  // Spread assigns (vector, subproblem) pairs. Interpolation assigns
+  // (vector, point chunk) pairs. Both use one team for the whole batch.
   if ((m.spopts.spread_direction == 1) != adjoint) {
     spreadSorted(reinterpret_cast<T *>(fwBatch), reinterpret_cast<const T *>(cBatch),
                  batchSize);
     return 0;
   }
-  for (int i = 0; i < batchSize; i++) {
-    std::complex<T> *fwi = fwBatch + i * nf(); // start of i'th fw array in
-                                               // fwBatch workspace or user array
-    std::complex<T> *ci = cBatch + i * m.nj;   // start of i'th c array in cBatch
-    spreadinterpSorted(reinterpret_cast<T *>(fwi), reinterpret_cast<T *>(ci), adjoint);
-  }
-  return 0;
+  return interpSorted(reinterpret_cast<T *>(fwBatch), reinterpret_cast<T *>(cBatch),
+                      batchSize);
 }
 
 template<typename T>

@@ -21,14 +21,14 @@ extern template void FINUFFT_PLAN_T<FLT>::spread_subproblem_3d(BIGINT, BIGINT, B
                                                                 UBIGINT, UBIGINT, UBIGINT,
                                                                 FLT *, UBIGINT, FLT *, FLT *,
                                                                 FLT *, FLT *) const noexcept;
-extern template int FINUFFT_PLAN_T<FLT>::interpSorted_1d(FLT *, FLT *) const;
-extern template int FINUFFT_PLAN_T<FLT>::interpSorted_2d(FLT *, FLT *) const;
-extern template int FINUFFT_PLAN_T<FLT>::interpSorted_3d(FLT *, FLT *) const;
+extern template int FINUFFT_PLAN_T<FLT>::interpSorted_1d(FLT *, FLT *, int) const;
+extern template int FINUFFT_PLAN_T<FLT>::interpSorted_2d(FLT *, FLT *, int) const;
+extern template int FINUFFT_PLAN_T<FLT>::interpSorted_3d(FLT *, FLT *, int) const;
 
 template int FINUFFT_PLAN_T<FLT>::spreadSorted(FLT *FINUFFT_RESTRICT, const FLT *,
                                                int) const;
 template int FINUFFT_PLAN_T<FLT>::interpSorted(FLT *FINUFFT_RESTRICT,
-                                               FLT *FINUFFT_RESTRICT) const;
+                                               FLT *FINUFFT_RESTRICT, int) const;
 template int FINUFFT_PLAN_T<FLT>::spreadinterpSorted(FLT *, FLT *, bool) const;
 template void FINUFFT_PLAN_T<FLT>::indexSort();
 template FLT FINUFFT_PLAN_T<FLT>::evaluate_kernel_runtime(FLT) const;

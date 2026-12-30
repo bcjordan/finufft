@@ -13,4 +13,4 @@ using FLT = double;
 template void FINUFFT_PLAN_T<FLT>::spread_subproblem_3d(
     BIGINT, BIGINT, BIGINT, UBIGINT, UBIGINT, UBIGINT, FLT *, UBIGINT, FLT *, FLT *,
     FLT *, FLT *) const noexcept;
-template int FINUFFT_PLAN_T<FLT>::interpSorted_3d(FLT *, FLT *) const;
+template int FINUFFT_PLAN_T<FLT>::interpSorted_3d(FLT *, FLT *, int) const;

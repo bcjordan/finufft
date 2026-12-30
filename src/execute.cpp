@@ -16,7 +16,7 @@ using FLT = double;
 extern template int FINUFFT_PLAN_T<FLT>::spreadSorted(FLT *FINUFFT_RESTRICT, const FLT *,
                                                       int) const;
 extern template int FINUFFT_PLAN_T<FLT>::interpSorted(FLT *FINUFFT_RESTRICT,
-                                                       FLT *FINUFFT_RESTRICT) const;
+                                                      FLT *FINUFFT_RESTRICT, int) const;
 extern template void FINUFFT_PLAN_T<FLT>::spread_subproblem_1d(BIGINT, UBIGINT, FLT *,
                                                                 UBIGINT, FLT *,
                                                                 FLT *) const noexcept;
@@ -26,9 +26,9 @@ extern template void FINUFFT_PLAN_T<FLT>::spread_subproblem_2d(
 extern template void FINUFFT_PLAN_T<FLT>::spread_subproblem_3d(
     BIGINT, BIGINT, BIGINT, UBIGINT, UBIGINT, UBIGINT, FLT *, UBIGINT, FLT *, FLT *,
     FLT *, FLT *) const noexcept;
-extern template int FINUFFT_PLAN_T<FLT>::interpSorted_1d(FLT *, FLT *) const;
-extern template int FINUFFT_PLAN_T<FLT>::interpSorted_2d(FLT *, FLT *) const;
-extern template int FINUFFT_PLAN_T<FLT>::interpSorted_3d(FLT *, FLT *) const;
+extern template int FINUFFT_PLAN_T<FLT>::interpSorted_1d(FLT *, FLT *, int) const;
+extern template int FINUFFT_PLAN_T<FLT>::interpSorted_2d(FLT *, FLT *, int) const;
+extern template int FINUFFT_PLAN_T<FLT>::interpSorted_3d(FLT *, FLT *, int) const;
 template int FINUFFT_PLAN_T<FLT>::execute_internal(
     std::complex<FLT> *cj, std::complex<FLT> *fk, bool adjoint, int ntrans_actual,
     std::complex<FLT> *aligned_scratch, size_t scratch_size) const;
