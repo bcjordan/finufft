@@ -57,22 +57,31 @@ static __global__ void cu_fseries_kernel_compute(
  */
 template<typename T>
 static __global__ void cu_nuft_kernel_compute(
-    cuda::std::array<CUFINUFFT_BIGINT, 3> nf123, const T *f, const T *z,
-    cuda::std::array<const T *, 3> kxyz, cuda::std::array<T *, 3> fwkerhalf, int ns) {
-  T J2        = ns / 2.0;
-  int q       = (int)(2 + 2.0 * J2);
-  int nf      = nf123[threadIdx.y];
-  const T *at = z + threadIdx.y * MAX_NQUAD;
-  const T *ft = f + threadIdx.y * MAX_NQUAD;
-  T *oarr     = fwkerhalf[threadIdx.y];
-  const T *k  = kxyz[threadIdx.y];
+    cuda::std::array<CUFINUFFT_BIGINT, 3> nf123, const T *__restrict__ f,
+    const T *__restrict__ z, cuda::std::array<const T *, 3> kxyz,
+    cuda::std::array<T *, 3> fwkerhalf, int ns) {
+  const int d   = blockIdx.y;
+  const int q   = int(2 + 2.0 * (ns * 0.5));
+  const int nf  = nf123[d];
+  __shared__ T s_at[MAX_NQUAD];
+  __shared__ T s_2ft[MAX_NQUAD];
+  if (threadIdx.x < q) {
+    s_at[threadIdx.x]  = z[d * MAX_NQUAD + threadIdx.x];
+    s_2ft[threadIdx.x] = f[d * MAX_NQUAD + threadIdx.x] * T(2);
+  }
+  __syncthreads();
+  T *__restrict__ oarr       = fwkerhalf[d];
+  const T *__restrict__ k    = kxyz[d];
   for (int i = blockDim.x * blockIdx.x + threadIdx.x; i < nf;
        i += blockDim.x * gridDim.x) {
-    T x = 0.0;
-    for (int n = 0; n < q; n++) {
-      x += ft[n] * T(2) * std::cos(k[i] * at[n]);
+    const T ki = cufinufft::loadReadOnly(k + i);
+    T x = T(0);
+    for (int n = 0; n < q; ++n) {
+      const T arg = ki * s_at[n];
+      const T cval = std::is_same_v<T, float> ? T(cosf(float(arg))) : T(cos(double(arg)));
+      x = cudaFMA(s_2ft[n], cval, x);
     }
-    oarr[i] = x;
+    cufinufft::storeCacheStreaming(oarr + i, x);
   }
 }
 
@@ -125,8 +134,8 @@ void nuft_kernel_compute(
 {
   int nout = max(max(nf123[0], nf123[1]), nf123[2]);
 
-  dim3 threadsPerBlock(16, dim);
-  dim3 numBlocks((nout + 16 - 1) / 16, 1);
+  dim3 threadsPerBlock(256, 1);
+  dim3 numBlocks((nout + 255) / 256, dim);
 
   cu_nuft_kernel_compute<<<numBlocks, threadsPerBlock, 0, stream>>>(
       nf123, d_f, d_z, d_kxyz,

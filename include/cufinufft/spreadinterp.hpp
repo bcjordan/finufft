@@ -285,31 +285,98 @@ __device__ int output_index_from_flat_local_index(
 // Iterates over all locations in a local subgrid, and for all pairs of
 // corresponding local and global pixels, calls the provided function.
 // Useful for copying between global and local grids.
+
+// Evaluate 1D kernel vector for a single coordinate (shared by parallel staging in Method 3)
+template<typename T, int KEREVALMETH, int ns>
+__device__ __forceinline__ void eval_kernel_1d(
+    T *ker, const T rescaled, const int s, const T sigma, const T es_c, const T es_beta) {
+  if constexpr (KEREVALMETH == 1) {
+    eval_kernel_vec_horner<T, ns>(ker, T(s) - rescaled, sigma);
+  } else {
+    eval_kernel_vec<T, ns>(ker, T(s) - rescaled, es_c, es_beta);
+  }
+}
+
+// Divide-free odometer traversal over local padded subgrid (with optional x-pitch >= P0).
+// Computes initial (n0, n1, n2) once per thread and advances with branchless carry.
+template<typename T, int ndim, int ns, typename Func>
+__device__ __forceinline__ void shared_mem_copy_helper_pitch(
+    cuda::std::array<int, 3> binsizes, cuda::std::array<int, ndim> offset,
+    cuda::std::array<int, 3> nf, int pitch0, Func func) {
+  constexpr auto ns_2 = (ns + 1) / 2;
+  auto [padded_size, N] = get_padded_subgrid_info<ndim, ns>(binsizes);
+
+  if constexpr (ndim == 1) {
+    const int P0 = padded_size[0];
+    for (int n0 = threadIdx.x; n0 < P0; n0 += blockDim.x) {
+      int idx0 = n0 + offset[0] - ns_2;
+      if (idx0 < nf[0] + ns_2) {
+        idx0 = idx0 < 0 ? idx0 + nf[0] : (idx0 >= nf[0] ? idx0 - nf[0] : idx0);
+        func(n0, idx0);
+      }
+    }
+  } else if constexpr (ndim == 2) {
+    const int P0 = padded_size[0];
+    const int P1 = padded_size[1];
+    int n0 = threadIdx.x % P0;
+    int n1 = threadIdx.x / P0;
+    const int d0 = blockDim.x % P0;
+    const int d1 = blockDim.x / P0;
+    for (int n = threadIdx.x; n < N; n += blockDim.x) {
+      int idx0 = n0 + offset[0] - ns_2;
+      int idx1 = n1 + offset[1] - ns_2;
+      if (idx0 < nf[0] + ns_2 && idx1 < nf[1] + ns_2) {
+        idx0 = idx0 < 0 ? idx0 + nf[0] : (idx0 >= nf[0] ? idx0 - nf[0] : idx0);
+        idx1 = idx1 < 0 ? idx1 + nf[1] : (idx1 >= nf[1] ? idx1 - nf[1] : idx1);
+        const int idx_sh = (pitch0 == P0) ? n : (n0 + pitch0 * n1);
+        func(idx_sh, idx0 + idx1 * nf[0]);
+      }
+      n0 += d0;
+      const int cy0 = (n0 >= P0);
+      n0 -= cy0 * P0;
+      n1 += d1 + cy0;
+    }
+  } else {
+    const int P0 = padded_size[0];
+    const int P1 = padded_size[1];
+    int n0 = threadIdx.x % P0;
+    int q  = threadIdx.x / P0;
+    int n1 = q % P1;
+    int n2 = q / P1;
+    const int d0 = blockDim.x % P0;
+    const int qd = blockDim.x / P0;
+    const int d1 = qd % P1;
+    const int d2 = qd / P1;
+    const int nf0 = nf[0];
+    const int nf01 = nf0 * nf[1];
+    for (int n = threadIdx.x; n < N; n += blockDim.x) {
+      int idx0 = n0 + offset[0] - ns_2;
+      int idx1 = n1 + offset[1] - ns_2;
+      int idx2 = n2 + offset[2] - ns_2;
+      if (idx0 < nf0 + ns_2 && idx1 < nf[1] + ns_2 && idx2 < nf[2] + ns_2) {
+        idx0 = idx0 < 0 ? idx0 + nf0 : (idx0 >= nf0 ? idx0 - nf0 : idx0);
+        idx1 = idx1 < 0 ? idx1 + nf[1] : (idx1 >= nf[1] ? idx1 - nf[1] : idx1);
+        idx2 = idx2 < 0 ? idx2 + nf[2] : (idx2 >= nf[2] ? idx2 - nf[2] : idx2);
+        const int idx_sh = (pitch0 == P0) ? n : (n0 + pitch0 * (n1 + P1 * n2));
+        func(idx_sh, idx0 + idx1 * nf0 + idx2 * nf01);
+      }
+      n0 += d0;
+      const int cy0 = (n0 >= P0);
+      n0 -= cy0 * P0;
+      n1 += d1 + cy0;
+      const int cy1 = (n1 >= P1);
+      n1 -= cy1 * P1;
+      n2 += d2 + cy1;
+    }
+  }
+}
+
 template<typename T, int ndim, int ns, typename Func>
 __device__ void shared_mem_copy_helper(cuda::std::array<int, 3> binsizes,
                                        cuda::std::array<int, ndim> offset,
                                        cuda::std::array<int, 3> nf, Func func) {
-  constexpr auto ns_2 = (ns + 1) / 2;
-
-  auto [padded_size, N] = get_padded_subgrid_info<ndim, ns>(binsizes);
-
-  for (int n = threadIdx.x; n < N; n += blockDim.x) {
-    bool in_region = true;
-    int flatidx    = n;
-    int globidx    = 0;
-    int globstride = 1;
-    for (int idim = 0; idim < ndim; ++idim) {
-      int idx0 = flatidx % padded_size[idim];
-      int idx  = idx0 + offset[idim] - ns_2;
-      if (idx >= nf[idim] + ns_2) in_region = false;
-      idx = idx < 0 ? idx + nf[idim] : (idx >= nf[idim] ? idx - nf[idim] : idx);
-      globidx += idx * globstride;
-      globstride *= nf[idim];
-      flatidx /= padded_size[idim];
-    }
-    if (in_region)
-      func(n, globidx); // atomicAddComplexGlobal<T>(fw + outidx, fwshared[n]);
-  }
+  constexpr auto rounded_ns = ((ns + 1) / 2) * 2;
+  shared_mem_copy_helper_pitch<T, ndim, ns>(binsizes, offset, nf, binsizes[0] + rounded_ns, func);
 }
 
 /* ------------------------- Spreading section ------------------------------ */
@@ -324,7 +391,22 @@ __global__ FINUFFT_FLATTEN void calc_bin_size_noghost(
   for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < M;
        i += gridDim.x * blockDim.x) {
     const int binidx = compute_bin_index<ndim>(i, nf, binsizes, nbins, xyz);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const unsigned active = __activemask();
+    const unsigned peers  = __match_any_sync(active, binidx);
+    const int leader      = __ffs(peers) - 1;
+    const int lane        = threadIdx.x & 31;
+    const int rank        = __popc(peers & ((1u << lane) - 1u));
+    const int count       = __popc(peers);
+    int base = 0;
+    if (lane == leader) {
+      base = atomicAdd(&bin_size[binidx], count);
+    }
+    base = __shfl_sync(peers, base, leader);
+    const int oldidx = base + rank;
+#else
     const int oldidx = atomicAdd(&bin_size[binidx], 1);
+#endif
     storeCacheStreaming(sortidx + i, oldidx);
   }
 }
@@ -369,6 +451,25 @@ static __global__ void map_b_into_subprob(
     for (int j = 0; j < loadReadOnly(d_numsubprob + i); j++) {
       d_subprob_to_bin[loadReadOnly(d_subprobstartpts + i) + j] = int(i);
     }
+  }
+}
+
+
+static __global__ void map_b_into_subprob_bs(
+    int *FINUFFT_RESTRICT d_subprob_to_bin, const int *FINUFFT_RESTRICT d_subprobstartpts,
+    const int totalnumsubprob, const int numbins) {
+  for (int s = threadIdx.x + blockIdx.x * blockDim.x; s < totalnumsubprob;
+       s += gridDim.x * blockDim.x) {
+    // upper_bound over d_subprobstartpts[0..numbins] minus 1
+    int lo = 0, hi = numbins;
+    while (lo < hi) {
+      int mid = lo + ((hi - lo) >> 1);
+      if (loadReadOnly(d_subprobstartpts + mid + 1) <= s)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    d_subprob_to_bin[s] = lo;
   }
 }
 

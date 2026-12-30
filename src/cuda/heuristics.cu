@@ -49,7 +49,8 @@ using std::max;
 
 template<typename T> std::size_t shared_memory_per_point(int dim, int ns) {
   return ns * sizeof(T) * dim       // kernel evaluations
-         + sizeof(int) * dim        // indexes
+         + sizeof(int) * dim        // shifted start indexes a_d
+         + sizeof(uint8_t) * dim    // a_d % ns for divide-free Romein mapping
          + sizeof(cuda_complex<T>); // strength
 }
 template std::size_t shared_memory_per_point<float>(int dim, int ns);
@@ -217,6 +218,8 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
   }
 
   case 3: {
+    if (opts->gpu_np < 0 || opts->gpu_np > shmem_limit / shmem_per_pt)
+      throw std::runtime_error("[cufinufft] Invalid Method 3 point count");
     const bool user_np  = (opts->gpu_np != 0);
     const bool user_bin = (opts->gpu_binsizex | opts->gpu_binsizey | opts->gpu_binsizez);
 
@@ -262,26 +265,46 @@ void cufinufft_setup_binsize(const GpuCapabilities &gpu, int type, int ns, int d
       }
       note = user_np ? "(user)" : "(user bin)";
     } else {
-      const int bin = valley_bin();
+      int bin = valley_bin();
+      int np  = derived_np;
+      if (dim == 3 && sizeof(T) == sizeof(double) && bin > 0) {
+        // The wide stencil amplifies flush traffic on small tiles. Use the
+        // per-block opt-in budget, including the residue bytes and the halo.
+        const auto fit = [&](int n) {
+          return find_bin_size<T>(shmem_limit - n * shmem_per_pt, dim, ns);
+        };
+        bin = fit(np);
+        if (fit(16) > bin) {
+          bin = fit(16);
+          np  = 16;
+        }
+      }
       if (bin < 1)
         throw std::runtime_error("[cufinufft] Insufficient shmem for Method 3 (ns=" +
                                  std::to_string(ns) + "). Try Method 1.");
       set_bins(bin);
-      opts->gpu_np = derived_np;
+      opts->gpu_np = np;
     }
     validate_fit(opts->gpu_np);
     debug_print(3, opts->gpu_np, note);
     break;
   }
 
-  case 4:
+  case 4: {
+    // Block gather imports one neighboring bin on each side of the output box.
+    const int halo = (ns + 1) / 2;
+    const int bin  = halo > 4 ? 8 : 4;
     if (opts->gpu_obinsizex == 0) opts->gpu_obinsizex = 8;
     if (opts->gpu_obinsizey == 0) opts->gpu_obinsizey = 8;
     if (opts->gpu_obinsizez == 0) opts->gpu_obinsizez = 8;
-    if (opts->gpu_binsizex == 0) opts->gpu_binsizex = 4;
-    if (opts->gpu_binsizey == 0) opts->gpu_binsizey = 4;
-    if (opts->gpu_binsizez == 0) opts->gpu_binsizez = 4;
+    set_bins(bin);
+    if (dim == 3 && (opts->gpu_binsizex < halo || opts->gpu_binsizey < halo ||
+                     opts->gpu_binsizez < halo)) {
+      fprintf(stderr, "[cufinufft] Method 4 needs a bin width of at least %d.\n", halo);
+      throw finufft::exception(FINUFFT_ERR_BINSIZE_NOTVALID);
+    }
     break;
+  }
 
   default:
     throw std::runtime_error(

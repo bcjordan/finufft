@@ -24,6 +24,56 @@
 #include <thrust/transform.h>
 #include <thrust/tuple.h>
 
+
+template<typename T>
+__device__ __forceinline__ void fast_sincos(T x, T *s, T *c) {
+  if constexpr (std::is_same_v<T, float>) {
+    sincosf(x, s, c);
+  } else {
+    sincos(x, s, c);
+  }
+}
+
+template<typename T, int ndim>
+static __global__ void t3_prephase_kernel(
+    int M, const T *__restrict__ dx, const T *__restrict__ dy, const T *__restrict__ dz,
+    T D0, T D1, T D2, T realsign, cuda_complex<T> *__restrict__ prephase) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < M;
+       i += blockDim.x * gridDim.x) {
+    T phase = D0 * cufinufft::loadReadOnly(dx + i);
+    if constexpr (ndim >= 2) phase = cufinufft::spreadinterp::cudaFMA(D1, cufinufft::loadReadOnly(dy + i), phase);
+    if constexpr (ndim == 3) phase = cufinufft::spreadinterp::cudaFMA(D2, cufinufft::loadReadOnly(dz + i), phase);
+    T sv, cv;
+    fast_sincos(phase, &sv, &cv);
+    cufinufft::storeCacheStreaming(prephase + i, cuda_complex<T>{cv, sv * realsign});
+  }
+}
+
+template<typename T, int ndim, bool WITH_PHASE>
+static __global__ void t3_deconv_fused_kernel(
+    int N, const T *__restrict__ p0, const T *__restrict__ p1, const T *__restrict__ p2,
+    const T *__restrict__ ds, const T *__restrict__ dt, const T *__restrict__ du,
+    T c0, T c1, T c2, T d0, T d1, T d2, T realsign,
+    cuda_complex<T> *__restrict__ deconv) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+       i += blockDim.x * gridDim.x) {
+    T phiHat = cufinufft::loadReadOnly(p0 + i);
+    if constexpr (ndim >= 2) phiHat *= cufinufft::loadReadOnly(p1 + i);
+    if constexpr (ndim == 3) phiHat *= cufinufft::loadReadOnly(p2 + i);
+    const T inv_phi = T(1) / phiHat;
+    if constexpr (WITH_PHASE) {
+      T phase = c0 * (cufinufft::loadReadOnly(ds + i) + d0);
+      if constexpr (ndim >= 2) phase = cufinufft::spreadinterp::cudaFMA(c1, cufinufft::loadReadOnly(dt + i) + d1, phase);
+      if constexpr (ndim == 3) phase = cufinufft::spreadinterp::cudaFMA(c2, cufinufft::loadReadOnly(du + i) + d2, phase);
+      T sv, cv;
+      fast_sincos(phase, &sv, &cv);
+      cufinufft::storeCacheStreaming(deconv + i, cuda_complex<T>{cv * inv_phi, (realsign * sv) * inv_phi});
+    } else {
+      cufinufft::storeCacheStreaming(deconv + i, cuda_complex<T>{inv_phi, T(0)});
+    }
+  }
+}
+
 template<typename T>
 void cufinufft_plan_t<T>::setpts_type12(int M_, const T *d_kx, const T *d_ky,
                                         const T *d_kz)
@@ -206,33 +256,16 @@ void cufinufft_plan_t<T>::setpts(int nj, const T *d_kx, const T *d_ky, const T *
         [ig, C] __host__ __device__(const T x) -> T { return (x + C) * ig; });
   }
   if (type3_params.D[0] != 0 || type3_params.D[1] != 0 || type3_params.D[2] != 0) {
-    // if ky is null, use kx for ky and kz
-    // this is not the most efficient implementation, but it is the most compact
-    const auto iterator =
-        thrust::make_zip_iterator(thrust::make_tuple(d_kx,
-                                                     // to avoid out of bounds access, use
-                                                     // kx if ky is null
-                                                     (dim > 1) ? d_ky : d_kx,
-                                                     // same idea as above
-                                                     (dim > 2) ? d_kz : d_kx));
     const auto D        = type3_params.D;
     const auto realsign = iflag >= 0 ? T(1) : T(-1);
-    thrust::transform(thrust_policy(), iterator, iterator + M, dethrust(prephase),
-                      [D, realsign] __host__
-                      __device__(const thrust::tuple<T, T, T> &tuple) -> cuda_complex<T> {
-                        const auto [x, y, z] = tuple;
-                        // no branching because D[1] and D[2] are 0 if dim < 2 and dim < 3
-                        // this is generally faster on GPU
-                        const auto phase     = D[0] * x + D[1] * y + D[2] * z;
-                        // TODO: nvcc should have the sincos function
-                        //       check the cos + i*sin
-                        //       ref: https://en.wikipedia.org/wiki/Cis_(mathematics)
-                        return cuda_complex<T>{std::cos(phase),
-                                               std::sin(phase) * realsign};
-                      });
-  } else {
-    thrust::fill(thrust_policy(), dethrust(prephase), dethrust(prephase) + M,
-                 cuda_complex<T>{1, 0});
+    const unsigned grid = unsigned((M + 255) / 256);
+    if (dim == 1)
+      t3_prephase_kernel<T, 1><<<grid, 256, 0, stream>>>(M, d_kx, nullptr, nullptr, D[0], D[1], D[2], realsign, dethrust(prephase));
+    else if (dim == 2)
+      t3_prephase_kernel<T, 2><<<grid, 256, 0, stream>>>(M, d_kx, d_ky, nullptr, D[0], D[1], D[2], realsign, dethrust(prephase));
+    else
+      t3_prephase_kernel<T, 3><<<grid, 256, 0, stream>>>(M, d_kx, d_ky, d_kz, D[0], D[1], D[2], realsign, dethrust(prephase));
+    THROW_IF_CUDA_ERROR();
   }
 
   for (int idim = 0; idim < dim; ++idim) {
@@ -272,49 +305,29 @@ void cufinufft_plan_t<T>::setpts(int nj, const T *d_kx, const T *d_ky, const T *
     const auto is_c_nonzero =
         type3_params.C[0] != 0 || type3_params.C[1] != 0 || type3_params.C[2] != 0;
 
-    const auto phi_hat_iterator = thrust::make_zip_iterator(
-        thrust::make_tuple(phi_hat123[0].data(),
-                           // to avoid out of bounds access, use phi_hat1 if dim < 2
-                           dim > 1 ? phi_hat123[1].data() : phi_hat123[0].data(),
-                           // to avoid out of bounds access, use phi_hat1 if dim < 3
-                           dim > 2 ? phi_hat123[2].data() : phi_hat123[0].data()));
-    auto xdim = dim;
-    thrust::transform(thrust_policy(), phi_hat_iterator, phi_hat_iterator + N,
-                      dethrust(deconv),
-                      [xdim] __host__
-                      __device__(const thrust::tuple<T, T, T> tuple) -> cuda_complex<T> {
-                        auto phiHat = thrust::get<0>(tuple);
-                        // in case dim < 2 or dim < 3, multiply by 1
-                        phiHat *= (xdim > 1) ? thrust::get<1>(tuple) : T(1);
-                        phiHat *= (xdim > 2) ? thrust::get<2>(tuple) : T(1);
-                        return {T(1) / phiHat, T(0)};
-                      });
-
+    const unsigned gridN = unsigned((N + 255) / 256);
+    const T *p0 = dethrust(phi_hat123[0]);
+    const T *p1 = dim > 1 ? dethrust(phi_hat123[1]) : nullptr;
+    const T *p2 = dim > 2 ? dethrust(phi_hat123[2]) : nullptr;
+    const T realsign = iflag >= 0 ? T(1) : T(-1);
     if (is_c_finite && is_c_nonzero) {
-      const auto c1       = type3_params.C[0];
-      const auto c2       = type3_params.C[1];
-      const auto c3       = type3_params.C[2];
-      const auto d1       = -type3_params.D[0];
-      const auto d2       = -type3_params.D[1];
-      const auto d3       = -type3_params.D[2];
-      const auto realsign = iflag >= 0 ? T(1) : T(-1);
-      // passing d_s three times if dim == 1 because d_t and d_u are not allocated
-      // passing d_s and d_t if dim == 2 because d_u is not allocated
-      const auto phase_iterator = thrust::make_zip_iterator(
-          thrust::make_tuple(d_s, dim > 1 ? d_t : d_s, dim > 2 ? d_u : d_s));
-      thrust::transform(
-          thrust_policy(), phase_iterator, phase_iterator + N, dethrust(deconv),
-          dethrust(deconv),
-          [c1, c2, c3, d1, d2, d3, realsign] __host__
-          __device__(const thrust::tuple<T, T, T> tuple,
-                     cuda_complex<T> deconv) -> cuda_complex<T> {
-            // d2 and d3 are 0 if dim < 2 and dim < 3
-            const auto phase = c1 * (thrust::get<0>(tuple) + d1) +
-                               c2 * (thrust::get<1>(tuple) + d2) +
-                               c3 * (thrust::get<2>(tuple) + d3);
-            return cuda_complex<T>{std::cos(phase), realsign * std::sin(phase)} * deconv;
-          });
+      const T c0 = type3_params.C[0], c1 = type3_params.C[1], c2 = type3_params.C[2];
+      const T d0 = -type3_params.D[0], d1 = -type3_params.D[1], d2 = -type3_params.D[2];
+      if (dim == 1)
+        t3_deconv_fused_kernel<T, 1, true><<<gridN, 256, 0, stream>>>(N, p0, p1, p2, d_s, nullptr, nullptr, c0, c1, c2, d0, d1, d2, realsign, dethrust(deconv));
+      else if (dim == 2)
+        t3_deconv_fused_kernel<T, 2, true><<<gridN, 256, 0, stream>>>(N, p0, p1, p2, d_s, d_t, nullptr, c0, c1, c2, d0, d1, d2, realsign, dethrust(deconv));
+      else
+        t3_deconv_fused_kernel<T, 3, true><<<gridN, 256, 0, stream>>>(N, p0, p1, p2, d_s, d_t, d_u, c0, c1, c2, d0, d1, d2, realsign, dethrust(deconv));
+    } else {
+      if (dim == 1)
+        t3_deconv_fused_kernel<T, 1, false><<<gridN, 256, 0, stream>>>(N, p0, p1, p2, d_s, nullptr, nullptr, T(0), T(0), T(0), T(0), T(0), T(0), realsign, dethrust(deconv));
+      else if (dim == 2)
+        t3_deconv_fused_kernel<T, 2, false><<<gridN, 256, 0, stream>>>(N, p0, p1, p2, d_s, d_t, nullptr, T(0), T(0), T(0), T(0), T(0), T(0), realsign, dethrust(deconv));
+      else
+        t3_deconv_fused_kernel<T, 3, false><<<gridN, 256, 0, stream>>>(N, p0, p1, p2, d_s, d_t, d_u, T(0), T(0), T(0), T(0), T(0), T(0), realsign, dethrust(deconv));
     }
+    THROW_IF_CUDA_ERROR();
     // exiting the block frees the memory allocated for phi_hat1, phi_hat2, and phi_hat3
     // and the precomputed data for the fseries kernel
     // since GPU memory is expensive, we should free it as soon as possible
@@ -332,11 +345,17 @@ void cufinufft_plan_t<T>::setpts(int nj, const T *d_kx, const T *d_ky, const T *
     // in one go rather than subdividing it again (it would need an fw buffer per
     // sub-batch, and the outer spread already materialized the whole batch).
     t2opts.gpu_maxbatchsize = batchsize;
-    // Release the old inner plan before allocating the new one to
-    // avoid holding both in memory at the same time, which could be wasteful.
-    t2_plan.reset();
-    t2_plan = std::make_unique<cufinufft_plan_t<T>>(2, dim, t2modes, iflag, batchsize,
-                                                    tol, t2opts);
+    // This cache belongs to a single outer plan. Precision, dimension, sign,
+    // device, stream, tolerance, kernel options and bin policy are fixed there.
+    // Never reinterpret a larger grid as a smaller one: mode strides differ.
+    const bool compatible = t2_plan && t2_plan->mstu == nf123 &&
+                            t2_plan->ntransf == batchsize;
+    if (!compatible) {
+      t2_plan.reset();
+      t2_plan = std::make_unique<cufinufft_plan_t<T>>(2, dim, t2modes, iflag, batchsize,
+                                                      tol, t2opts);
+    }
+    // STU may have moved even when its length is unchanged. Re-sort unconditionally.
     t2_plan->setpts_type12(N, STU[0], STU[1], STU[2]);
     if (t2_plan->spopts.spread_direction != 2) {
       fprintf(stderr, "[%s] inner t2 plan cufinufft_setpts_12 wrong direction\n",

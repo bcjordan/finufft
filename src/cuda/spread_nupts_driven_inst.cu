@@ -1,7 +1,4 @@
-// Per-dim instantiation TU: nupts-driven spread (gpu_method = 1).
-// Compiled three times by CMake (foreach dim), each invocation passing
-// -DCUFINUFFT_DIM={1,2,3}; produces one object per dim.
-
+// Per-dim instantiation TU: nupts-driven spread (gpu_method = 1), sort=warp_agg.
 #include "spreadinterp_common.cuh"
 #include <cstdint>
 #include <cufinufft/spreadinterp.hpp>
@@ -14,18 +11,17 @@
 namespace cufinufft {
 namespace spreadinterp {
 
-// Nupts-driven spreading kernel
-template<typename T, int KEREVALMETH, int ndim, int ns>
+template<typename T, int KEREVALMETH, int ndim, int ns, bool HAS_PERM>
 __global__ FINUFFT_FLATTEN void spread_nupts_driven(
     cufinufft_gpu_data<T> p, const cuda_complex<T> *c, cuda_complex<T> *fw) {
 
-  T sigma   = p.sigma;
-  T es_c    = p.es_c;
-  T es_beta = p.es_beta;
+  const T sigma   = p.sigma;
+  const T es_c    = p.es_c;
+  const T es_beta = p.es_beta;
 
   for (int i = blockDim.x * blockIdx.x + threadIdx.x; i < p.M;
        i += blockDim.x * gridDim.x) {
-    const auto nuptsidx = loadReadOnly(p.idxnupts + i);
+    const auto nuptsidx = HAS_PERM ? loadReadOnly(p.idxnupts + i) : i;
     auto [ker, start]   = get_kerval_and_startpos_nuptsdriven<T, KEREVALMETH, ndim, ns>(
         nuptsidx, p.xyz, p.nf123, sigma, es_c, es_beta);
 
@@ -62,23 +58,31 @@ __global__ FINUFFT_FLATTEN void spread_nupts_driven(
   }
 }
 
-// Nupts-driven spreading CPU driver
 template<typename T, int ndim, int ns>
 void spread_nupts_driven_launch(const cufinufft_plan_t<T> &d_plan,
                                 const cuda_complex<T> *c, cuda_complex<T> *fw,
                                 int blksize) {
-  const dim3 threadsPerBlock{16, 1, 1};
-  const dim3 blocks{(unsigned(d_plan.M) + 15) / 16, 1, 1};
+  constexpr unsigned tpb = 64;
+  const dim3 threadsPerBlock{tpb, 1, 1};
+  const dim3 blocks{(unsigned(d_plan.M) + tpb - 1) / tpb, 1, 1};
+  const bool has_perm = !d_plan.idxnupts.empty();
 
-  const auto launch = [&](auto kernel) {
+  const auto launch   = [&](auto kernel) {
     for (std::int64_t t = 0; t < blksize; t++) {
       kernel<<<blocks, threadsPerBlock, 0, d_plan.stream>>>(d_plan, c + t * d_plan.M,
                                                             fw + t * d_plan.nf);
       THROW_IF_CUDA_ERROR();
     }
   };
-  (d_plan.opts.gpu_kerevalmeth == 1) ? launch(spread_nupts_driven<T, 1, ndim, ns>)
-                                     : launch(spread_nupts_driven<T, 0, ndim, ns>);
+  if (has_perm) {
+    (d_plan.opts.gpu_kerevalmeth == 1)
+        ? launch(spread_nupts_driven<T, 1, ndim, ns, true>)
+        : launch(spread_nupts_driven<T, 0, ndim, ns, true>);
+  } else {
+    (d_plan.opts.gpu_kerevalmeth == 1)
+        ? launch(spread_nupts_driven<T, 1, ndim, ns, false>)
+        : launch(spread_nupts_driven<T, 0, ndim, ns, false>);
+  }
 }
 
 template<typename T, int Ndim> struct SpreadNuptsDrivenCaller {
@@ -102,9 +106,6 @@ void do_spread_nupts_driven(const cufinufft_plan_t<T> &p, const cuda_complex<T> 
 
 template<typename T, int Ndim> void do_indexSort_nupts_driven(cufinufft_plan_t<T> &p) {
   auto layout = compute_bin_layout<Ndim>(p.opts, p.nf123);
-  // One bin: the counting sort can only emit an arbitrary intra-bin order,
-  // i.e. no order at all. Skip its single-counter atomic hotspot and take the
-  // identity, which the GM kernel measures at least as fast.
   if (p.opts.gpu_sort && layout.nbins_tot > 1) {
     auto &nbins                  = layout.nbins;
     const std::int64_t nbins_tot = layout.nbins_tot;
@@ -126,8 +127,8 @@ template<typename T, int Ndim> void do_indexSort_nupts_driven(cufinufft_plan_t<T
             dethrust(p.idxnupts), p.nf123);
     THROW_IF_CUDA_ERROR();
   } else {
-    thrust::sequence(p.thrust_policy(), p.idxnupts.begin(), p.idxnupts.begin() + p.M);
-    THROW_IF_CUDA_ERROR();
+    // Use the implicit identity permutation.
+    resize_discard(p.idxnupts, 0);
   }
 }
 

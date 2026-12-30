@@ -21,44 +21,68 @@
 // Note: assume modeord=0: CMCL-compatible mode ordering in fk (from -N/2 up
 // to N/2-1), modeord=1: FFT-compatible mode ordering in fk (from 0 to N/2-1, then -N/2 up
 // to -1).
-template<typename T, int modeord, int ndim>
+template<typename T, int modeord, int ndim, bool fw2fk>
 static __global__ void deconv_nd(
-    cuda::std::array<int, 3> mstu, cuda::std::array<int, 3> nf123, cuda_complex<T> *fw,
-    cuda_complex<T> *fk, cuda::std::array<const T *, 3> fwkerhalf, bool fw2fk) {
+    cuda::std::array<int, 3> mstu, cuda::std::array<int, 3> nf123,
+    cuda_complex<T> *__restrict__ fw, cuda_complex<T> *__restrict__ fk,
+    cuda::std::array<const T *, 3> fwkerhalf, int blksize, int bpr,
+    std::int64_t nmodes, std::int64_t nftot) {
+  const int row = blockIdx.x / bpr;
+  const int k0  = (blockIdx.x - row * bpr) * blockDim.x + threadIdx.x;
+  if (k0 >= mstu[0]) return;
 
-  cuda::std::array<int, 3> m_acc{1, mstu[0], mstu[0] * mstu[1]};
-  int mtotal = m_acc[ndim - 1] * mstu[ndim - 1];
-  cuda::std::array<int, 3> nf_acc{1, nf123[0], nf123[0] * nf123[1]};
+  int k1 = 0, k2 = 0;
+  if constexpr (ndim == 2) {
+    k1 = row;
+    if (k1 >= mstu[1]) return;
+  } else if constexpr (ndim == 3) {
+    k2 = row / mstu[1];
+    k1 = row - k2 * mstu[1];
+    if (k2 >= mstu[2]) return;
+  }
 
-  for (int i = blockDim.x * blockIdx.x + threadIdx.x; i < mtotal;
-       i += blockDim.x * gridDim.x) {
-    cuda::std::array<int, 3> k;
-    if constexpr (ndim == 1) k = {i, 0, 0};
-    if constexpr (ndim == 2) k = {i % mstu[0], i / mstu[0], 0};
-    if constexpr (ndim == 3)
-      k = {i % mstu[0], (i / mstu[0]) % mstu[1], (i / mstu[0]) / mstu[1]};
-    T kervalue = 1;
-    int fkidx = 0, fwidx = 0;
-    for (int idim = 0; idim < ndim; ++idim) {
-      int wn, fwkerindn;
-      if constexpr (modeord == 0) {
-        int pivot = k[idim] - mstu[idim] / 2;
-        wn        = (pivot >= 0) ? pivot : nf123[idim] + pivot;
-        fwkerindn = abs(pivot);
-      } else {
-        int pivot = k[idim] - mstu[idim] + mstu[idim] / 2;
-        wn        = (pivot >= 0) ? nf123[idim] + k[idim] - mstu[idim] : k[idim];
-        fwkerindn = (pivot >= 0) ? mstu[idim] - k[idim] : k[idim];
-      }
-      kervalue *= fwkerhalf[idim][fwkerindn];
-      fwidx += wn * nf_acc[idim];
-      fkidx += k[idim] * m_acc[idim];
-    }
-
-    if (fw2fk) {
-      fk[fkidx] = fw[fwidx] / kervalue;
+  auto map_dim = [&](int k, int m, int nf, const T *ker) -> cuda::std::pair<int, T> {
+    int wn, kind;
+    if constexpr (modeord == 0) {
+      int pivot = k - m / 2;
+      wn   = (pivot >= 0) ? pivot : nf + pivot;
+      kind = pivot >= 0 ? pivot : -pivot;
     } else {
-      fw[fwidx] = fk[fkidx] / kervalue;
+      int pivot = k - m + m / 2;
+      wn   = (pivot >= 0) ? nf + k - m : k;
+      kind = (pivot >= 0) ? m - k : k;
+    }
+    return {wn, cufinufft::loadReadOnly(ker + kind)};
+  };
+
+  const auto [wn0, kv0] = map_dim(k0, mstu[0], nf123[0], fwkerhalf[0]);
+  T kervalue = kv0;
+  int fwidx = wn0;
+  int fkidx = k0;
+
+  if constexpr (ndim >= 2) {
+    const auto [wn1, kv1] = map_dim(k1, mstu[1], nf123[1], fwkerhalf[1]);
+    kervalue *= kv1;
+    fwidx += wn1 * nf123[0];
+    fkidx += k1 * mstu[0];
+  }
+  if constexpr (ndim == 3) {
+    const auto [wn2, kv2] = map_dim(k2, mstu[2], nf123[2], fwkerhalf[2]);
+    kervalue *= kv2;
+    fwidx += wn2 * (nf123[0] * nf123[1]);
+    fkidx += k2 * (mstu[0] * mstu[1]);
+  }
+
+  const T inv_ker = kervalue != T(0) ? T(1) / kervalue : T(0);
+  for (int t = 0; t < blksize; ++t) {
+    if constexpr (fw2fk) {
+      const auto v = cufinufft::loadReadOnly(fw + std::int64_t(t) * nftot + fwidx);
+      cufinufft::storeCacheStreaming(fk + std::int64_t(t) * nmodes + fkidx,
+                                     cuda_complex<T>{v.real() * inv_ker, v.imag() * inv_ker});
+    } else {
+      const auto v = cufinufft::loadReadOnly(fk + std::int64_t(t) * nmodes + fkidx);
+      cufinufft::storeCacheStreaming(fw + std::int64_t(t) * nftot + fwidx,
+                                     cuda_complex<T>{v.real() * inv_ker, v.imag() * inv_ker});
     }
   }
 }
@@ -67,28 +91,31 @@ template<typename T>
 template<int modeord, int ndim>
 void cufinufft_plan_t<T>::deconvolve_nd(cuda_complex<T> *fw, cuda_complex<T> *fk,
                                         int blksize) const
-/*
-    wrapper for deconvolution & amplification in 1/2/3D.
-
-    Melody Shih 11/21/21
-*/
 {
-  // 64-bit: each of these is at most nf, so it fits MAX_NF (INT32_MAX), but the
-  // batchsize * nftot and t * nmodes offsets below do not.
   std::int64_t nmodes = 1, nftot = 1;
   for (int idim = 0; idim < ndim; ++idim) {
     nmodes *= mstu[idim];
     nftot *= nf123[idim];
   }
+  if (nmodes == 0) return;
 
-  bool fw2fk = spopts.spread_direction == 1;
+  const bool fw2fk = spopts.spread_direction == 1;
   if (!fw2fk)
     checkCudaErrors(
-        cudaMemsetAsync(fw, 0, batchsize * nftot * sizeof(cuda_complex<T>), stream));
+        cudaMemsetAsync(fw, 0, std::size_t(blksize) * nftot * sizeof(cuda_complex<T>), stream));
 
-  for (std::int64_t t = 0; t < blksize; t++)
-    deconv_nd<T, modeord, ndim><<<unsigned((nmodes + 256 - 1) / 256), 256, 0, stream>>>(
-        mstu, nf123, fw + t * nftot, fk + t * nmodes, dethrust(fwkerhalf), fw2fk);
+  const int tpb = (mstu[0] <= 64) ? 64 : ((mstu[0] <= 128) ? 128 : 256);
+  const int bpr = 1 + (mstu[0] - 1) / tpb;
+  const int nrows = (ndim == 1) ? 1 : ((ndim == 2) ? mstu[1] : (mstu[1] * mstu[2]));
+  const unsigned grid = unsigned(bpr * nrows);
+
+  if (fw2fk) {
+    deconv_nd<T, modeord, ndim, true><<<grid, tpb, 0, stream>>>(
+        mstu, nf123, fw, fk, dethrust(fwkerhalf), blksize, bpr, nmodes, nftot);
+  } else {
+    deconv_nd<T, modeord, ndim, false><<<grid, tpb, 0, stream>>>(
+        mstu, nf123, fw, fk, dethrust(fwkerhalf), blksize, bpr, nmodes, nftot);
+  }
 }
 
 template<typename T>
@@ -127,12 +154,12 @@ void cufinufft_plan_t<T>::execute_type1(cuda_complex<T> *d_c, cuda_complex<T> *d
   // Uninitialized: spread memsets fw below. Size 0 when spreading only, which spreads
   // straight into f.
   const bool spread_only = opts.gpu_spreadinterponly;
-  gpu_scratch<cuda_complex<T>> fwp(spread_only ? 0 : std::size_t(nf) * batchsize, alloc);
+  if (!spread_only) fw_cache.ensure(std::size_t(nf) * batchsize);
   for (std::int64_t i = 0; i * batchsize < ntransf; i++) {
     int blksize   = int(std::min<std::int64_t>(ntransf - i * batchsize, batchsize));
     const auto *c = d_c + i * batchsize * M;
     auto *fk = d_fk + i * batchsize * nmodes; // deconvolve writes user output f
-    auto *fw = spread_only ? fk : fwp.data();
+    auto *fw = spread_only ? fk : fw_cache.data();
 
     checkCudaErrors(cudaMemsetAsync(
         fw, 0, std::size_t(blksize) * nf * sizeof(cuda_complex<T>), stream));
@@ -180,9 +207,8 @@ void cufinufft_plan_t<T>::execute_type2(cuda_complex<T> *d_c, cuda_complex<T> *d
   // Uninitialized: deconvolve overwrites fw below. Size 0 when interpolating only, which
   // reads f directly.
   const bool interp_only = opts.gpu_spreadinterponly;
-  gpu_scratch<cuda_complex<T>> fwp(
-      interp_only || fw_scratch ? 0 : std::size_t(nf) * batchsize, alloc);
-  auto *const fwbuf = fw_scratch ? fw_scratch : fwp.data();
+  if (!interp_only && !fw_scratch) fw_cache.ensure(std::size_t(nf) * batchsize);
+  auto *const fwbuf = fw_scratch ? fw_scratch : fw_cache.data();
   // cufft_ex transforms all `batchsize` grids even when blksize < batchsize; the extra
   // ones hold stale data and are discarded.
   for (std::int64_t i = 0; i * batchsize < ntransf_for_this_run; i++) {
@@ -228,8 +254,8 @@ void cufinufft_plan_t<T>::execute_type3(cuda_complex<T> *d_c,
   // and deconvolve_nd overwrites the whole batchsize*nf before reading it.
   gpu_scratch<cuda_complex<T>> CpBatch(std::size_t(std::max(M, t2_plan->nf)) * batchsize,
                                        alloc);
-  gpu_array<cuda_complex<T>> fwp(std::size_t(nf) * batchsize, alloc);
-  auto *fw = dethrust(fwp);
+  gpu_scratch<cuda_complex<T>> fwp(std::size_t(nf) * batchsize, alloc);
+  auto *fw = fwp.data();
   for (std::int64_t i = 0; i * batchsize < ntransf; i++) {
     int blksize = int(std::min<std::int64_t>(ntransf - i * batchsize, batchsize));
     cuda_complex<T> *d_cstart  = d_c + i * batchsize * M;
@@ -241,14 +267,21 @@ void cufinufft_plan_t<T>::execute_type3(cuda_complex<T> *d_c,
     // NOTE: fw might need to be set to 0
     checkCudaErrors(cudaMemsetAsync(
         fw, 0, std::size_t(blksize) * nf * sizeof(cuda_complex<T>), stream));
-    // Step 0: pre-phase the input strengths
-    for (std::int64_t block = 0; block < blksize; block++) {
-      thrust::transform(thrust_policy(), dethrust(prephase), dethrust(prephase) + M,
-                        d_cstart + block * M, c + block * M,
-                        thrust::multiplies<cuda_complex<T>>());
+    // Step 0: pre-phase the input strengths (skip pass when D == 0 -> unit prephase)
+    const bool unit_prephase = (type3_params.D[0] == T(0) &&
+                                type3_params.D[1] == T(0) &&
+                                type3_params.D[2] == T(0));
+    const cuda_complex<T> *spread_in = d_cstart;
+    if (!unit_prephase) {
+      for (std::int64_t block = 0; block < blksize; block++) {
+        thrust::transform(thrust_policy(), dethrust(prephase), dethrust(prephase) + M,
+                          d_cstart + block * M, c + block * M,
+                          thrust::multiplies<cuda_complex<T>>());
+      }
+      spread_in = c;
     }
     // Step 1: Spread
-    spreadSorted(c, fk, blksize);
+    spreadSorted(spread_in, fk, blksize);
     // now fk = fw contains the spread values
     // Step 2: Type 2 NUFFT
     // type 2 goes from fk to c

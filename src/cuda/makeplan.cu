@@ -184,15 +184,16 @@ template<typename T> void cufinufft_plan_t<T>::allocate_nupts() {
   switch (opts.gpu_method) {
   case 1: {
     if (opts.gpu_sort) {
-      // bin = nf leaves one bin; do_indexSort then takes the identity path and
-      // sortidx is never touched — skip its M-sized allocation.
+      // A single bin has an implicit identity permutation.
       using cufinufft::spreadinterp::get_nbins;
       using cufinufft::spreadinterp::nbins_total;
       const cuda::std::array<int, 3> bs{opts.gpu_binsizex, opts.gpu_binsizey,
                                         opts.gpu_binsizez};
-      if (nbins_total(get_nbins<3>(nf123, bs)) > 1) newsize_sortidx = M;
+      if (nbins_total(get_nbins<3>(nf123, bs)) > 1) {
+        newsize_sortidx  = M;
+        newsize_idxnupts = M;
+      }
     }
-    newsize_idxnupts = M;
   } break;
   case 2:
   case 3: {
@@ -329,20 +330,19 @@ cufinufft_plan_t<T>::cufinufft_plan_t(int type_, int dim_, const int *nmodes, in
   {
     /* Automatically set GPU method. */
     const bool auto_method = opts.gpu_method == 0;
-    if (auto_method) {
-      // Default to method 2 (SM) for type 1/3, otherwise method 1 (GM).
-      opts.gpu_method = (type == 1 || type == 3) ? 2 : 1;
-    }
-    try {
-      cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
-    } catch (const std::runtime_error &e) {
-      if (auto_method) {
-        // Auto-selection of SM failed, fall back to GM and try again.
-        opts.gpu_method = 1;
+    const auto requested = opts;
+    const int first = type == 2 ? 1 : (dim >= 2 ? 3 : 2);
+    for (int method = auto_method ? first : opts.gpu_method; ; --method) {
+      // A failed attempt may have filled in only some dimensions.
+      opts = requested;
+      opts.gpu_method = method;
+      if (method != 3) opts.gpu_np = 0;
+      try {
         cufinufft_setup_binsize<T>(gpu, type, spopts.nspread, dim, mstu.data(), &opts);
-      } else {
-        // User-specified method failed, or the fallback GM method failed.
-        fprintf(stderr, "%s, method %d\n", e.what(), opts.gpu_method);
+        break;
+      } catch (const std::runtime_error &e) {
+        if (auto_method && method > 1) continue;
+        fprintf(stderr, "%s, method %d\n", e.what(), method);
         throw finufft::exception(FINUFFT_ERR_INSUFFICIENT_SHMEM);
       }
     }
